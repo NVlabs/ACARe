@@ -1,0 +1,3 @@
+# Patch context carries whitespace from upstream source.
+patches/agentir/*.patch -whitespace
+*.sh text eol=lf

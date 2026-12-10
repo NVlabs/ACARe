@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "acar-dataset"
+version = "0.1.0"
+description = "Dataset curation for the agent-context-aware reranker: rollouts, oracle reranking, negative mining, and the training mix."
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dependencies = [
+    "datasets",
+    "faiss-cpu",
+    "litellm",
+    "numpy",
+    "openai",
+    "torch",
+    "transformers",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

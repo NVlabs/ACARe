@@ -1,0 +1,22 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv
+.DS_Store
+.pytest_cache/
+build/
+dist/
+
+# Local launcher configuration can contain credentials.
+.env
+.env.*
+!.env.example
+
+# Produced artifacts. dataset/data is the default ACAR_DATA; everything in it is
+# regenerable by the pipeline. training/data is NOT ignored -- the committed sample lives
+# there and is small on purpose.
+dataset/data/
+
+# Large or licensed input artifacts are local-only.
+dataset/inputs/*
+!dataset/inputs/README.md

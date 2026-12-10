@@ -1,0 +1,13 @@
+diff --git a/searcher/searchers/faiss_searcher.py b/searcher/searchers/faiss_searcher.py
+index 5a30a48..94fe355 100644
+--- a/searcher/searchers/faiss_searcher.py
++++ b/searcher/searchers/faiss_searcher.py
+@@ -17,7 +17,7 @@ from tqdm import tqdm
+ 
+ from tevatron.retriever.searcher import FaissFlatSearcher
+ from tevatron.retriever.arguments import ModelArguments
+-from tevatron.retriever.driver.encode import DenseModel
++from tevatron.retriever.modeling import DenseModel
+ from transformers import AutoTokenizer, AutoModel
+ from datasets import load_dataset
+ 

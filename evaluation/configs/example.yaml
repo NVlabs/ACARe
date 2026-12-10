@@ -1,0 +1,126 @@
+# Example evaluation arms. Copy this file, point ACAR_EVAL_CONFIG at your copy, and edit.
+#
+# An "arm" is a (dataset, retriever, reranker) triple. The scripts take the retriever and
+# reranker by KEY from this file, so a model id, its device and its args are written once.
+#
+# This ships one CPU arm that runs anywhere (bm25 + no reranker -- CPU only because BM25 is
+# lexical and the reranker is off) and GPU arms that need weights in the local HF cache.
+# Keep it small: it is a template, not a matrix.
+
+schema_version: 1
+
+evaluation:
+  split: test
+  language: english
+  top_k: 100
+  rerank_depth: 100
+  # `none` scores exhaustively rather than through an approximate index. Exact is the right
+  # default for a benchmark: an ANN recall miss would be scored as a retrieval failure.
+  ann_backend: none
+  backend_adapter: hf
+  # Fixes which queries --num-queries samples, so two arms compared at the same N see the
+  # same queries. Changing it invalidates comparisons against earlier runs.
+  seed: 42
+
+retrievers:
+  bm25:
+    label: BM25
+    backend: bm25
+    device: cpu
+    pipeline_args:
+      cache_dir: cache/bm25s
+      model_id: bm25
+      # k1: 0.9, b: 0.4 matches BRIGHT/TRQA; BrowseComp-Plus paper runs used k1: 16, b: 1.
+      k1: 0.9
+      b: 0.4
+
+  nemotron_embed_8b:
+    label: Nemotron-3-Embed-8B-BF16
+    backend: ministral-embed
+    device: cuda:0
+    pipeline_args:
+      model_id: nvidia/Nemotron-3-Embed-8B-BF16
+      max_length: 8192
+      # Pooling and the prefixes are the model's own conventions and MUST match whatever
+      # embedded the corpus. Mismatch here is silent: queries land in a different space
+      # from the index and retrieval quietly returns near-noise.
+      pooling: avg
+      query_prefix: "query: "
+      doc_prefix: "passage: "
+      corpus_batch_size: 4
+      max_scoring_batch_size: 4096
+      checkpoint_every_n_batches: 32
+      quantization: none
+      # Set by cache_corpus.sh when SHARDS > 1; leave at the single-process defaults here.
+      embedding_rank: 0
+      embedding_world_size: 1
+
+rerankers:
+  "off":
+    label: No reranker
+    enabled: false
+
+  qwen3_4b_oob:
+    label: Qwen3-Reranker-4B, off the shelf
+    enabled: true
+    backend: qwen3-reranker-4b
+    device: cuda:1
+    # The baseline the finetuned arms are measured against.
+    context_mode: none
+    args:
+      model_id: Qwen/Qwen3-Reranker-4B
+      max_length: 8192
+      batch_size: 256
+      max_num_seqs: 256
+      max_num_batched_tokens: 8192
+      enforce_eager: true
+      gpu_memory_utilization: 0.8
+      tensor_parallel_size: 1
+
+  finetuned_ctxboth:
+    label: Fine-tuned context-aware reranker, full context
+    enabled: true
+    backend: qwen3-reranker-4b
+    device: cuda:1
+    # Reranker context_mode: none | reasoning | global_query | both. `both` feeds the
+    # reasoning trace AND the originating question. Only the agentic path supplies those
+    # fields, so one-shot arms must use `none`. See ../README.md for reported research
+    # results and their scope. (The retriever side accepts only none | reasoning.)
+    context_mode: both
+    args:
+      # Defaults to the released ACARe-4B checkpoint. A local training run's consolidated/
+      # directory works identically without trust_remote_code (both are plain Qwen3ForCausalLM).
+      model_id: nvidia/Nemotron-Labs-Agent-Context-Aware-Rerank-4B
+      max_length: 8192
+      batch_size: 256
+      max_num_seqs: 256
+      max_num_batched_tokens: 8192
+      enforce_eager: true
+      gpu_memory_utilization: 0.8
+      tensor_parallel_size: 1
+      # Per-field caps, mirroring the collator used in training.
+      global_query_max_length: 2048
+      sub_query_max_length: 256
+      reasoning_max_length: 512
+
+# Per-dataset overrides, keyed by dataset name or by the part before the '/'. Only the
+# agentic path reads these.
+#
+# max_passage_tokens caps how much of each passage the agent is shown. BrowseComp-Plus
+# passages are scraped web pages, and the paper runs cap them at 512; BRIGHT and TRQA are
+# left uncapped. Leaving it unset is NOT the same as the paper's BCP setting -- the agent
+# then receives whole pages, which changes both token cost and its behaviour.
+datasets:
+  browsecomp_plus:
+    max_passage_tokens: 512
+
+agent:
+  # Drives the agentic path only.
+  # Required for agentic evaluation: the LiteLLM model ID served by your endpoint.
+  # Keep the original experiment's model when reproducing its results.
+  llm_model: ""
+  reasoning_effort: high
+  num_concurrent: 2
+  target_top_k: 10
+  retriever_top_k: 100
+  disable_think: true

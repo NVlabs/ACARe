@@ -1,0 +1,128 @@
+diff --git a/searcher/searchers/faiss_searcher.py b/searcher/searchers/faiss_searcher.py
+index 5a30a48..dbf31e3 100644
+--- a/searcher/searchers/faiss_searcher.py
++++ b/searcher/searchers/faiss_searcher.py
+@@ -100,6 +100,15 @@ class FaissSearcher(BaseSearcher):
+         self.model = None
+         self.query_tokenizer = None
+         self.model_lock = threading.Lock()  # Thread safety for model and tokenizer
++        # The FAISS index needs its own lock. On a GPU-enabled faiss build the index is
++        # cloned onto the device behind a single StandardGpuResources whose stack
++        # allocator is NOT safe for concurrent queries: two rollout threads searching
++        # at once abort the process with
++        #   Faiss assertion 'p + size == head_' failed in StackDeviceMemory::returnAlloc
++        # Serialising the search costs almost nothing -- a GPU search over 1.1M vectors
++        # is milliseconds against seconds of LLM latency per turn -- and keeps the GPU
++        # speed that the CPU fallback gave up.
++        self.index_lock = threading.Lock()  # Thread safety for FAISS index search
+         self.lookup = None
+         self.docid_to_text = None
+         
+@@ -142,6 +151,17 @@ class FaissSearcher(BaseSearcher):
+         self._setup_gpu()
+     
+     def _setup_gpu(self) -> None:
++        # FAISS_FORCE_CPU=1 keeps the index on CPU even when a GPU-enabled faiss build sees
++        # one. The single-GPU path below shares one StandardGpuResources across all callers,
++        # and its stack allocator is not safe for concurrent queries: two rollout threads
++        # searching at once abort the process with
++        #   Faiss assertion 'p + size == head_' failed in StackDeviceMemory::returnAlloc
++        # The reference rollouts used faiss-cpu, which did not encounter this GPU issue;
++        # this guard restores the same CPU search with a GPU-enabled FAISS build. Exact
++        # IndexFlatIP search either way -- the GPU path additionally forces useFloat16.
++        if os.getenv("FAISS_FORCE_CPU") == "1":
++            logger.info("FAISS_FORCE_CPU=1 -- keeping the index on CPU")
++            return
+         num_gpus = faiss.get_num_gpus()
+         if num_gpus == 0:
+             logger.info("No GPU found or using faiss-cpu. Using CPU.")
+@@ -184,7 +204,14 @@ class FaissSearcher(BaseSearcher):
+             normalize=model_args.normalize,
+             lora_name_or_path=model_args.lora_name_or_path,
+             torch_dtype=torch_dtype,
+-            attn_implementation=model_args.attn_implementation,
++            # Honour the caller's choice; tevatron's ModelArguments defaults to
++            # "flash_attention_2", which is often not installed. transformers
++            # 4.x tolerated that, but 5.x raises ImportError at construction. sdpa is also
++            # what built the FAISS indexes (acar_dataset.embedding passes no
++            # attn_implementation, so transformers' own default applies), so matching it
++            # keeps query and index on the same kernel.
++            attn_implementation=getattr(self.args, "attn_implementation", None)
++                                or model_args.attn_implementation,
+         )
+         
+         self.model = self.model.to('cuda' if torch.cuda.is_available() else 'cpu')
+@@ -203,26 +230,43 @@ class FaissSearcher(BaseSearcher):
+         try:
+             ds = load_dataset(self.args.dataset_name, data_files=self.args.data_files, split='train')
+ 
+-            docid_to_text = {}
+-            for row in ds:
+-                if 'docid' in row:
+-                    doc_id = row['docid']
+-                elif 'id' in row:
+-                    doc_id = row['id']
+-                else:
+-                    raise ValueError("Row must contain either 'docid' or 'id' field")
+-                
+-                if 'text' in row:
+-                    text = row['text']
+-                elif 'contents' in row:
+-                    text = row['contents']
+-                else:
+-                    raise ValueError("Row must contain either 'text' or 'contents' field")
+-                
+-                docid_to_text[doc_id] = text
+-            
+-            self.docid_to_text = docid_to_text
+-            logger.info(f'Loaded {len(self.docid_to_text)} passages from dataset')
++            # LAZY: map docid -> ROW INDEX and read text from Arrow on demand.
++            #
++            # The original built {docid: full_text} for every row. On a 7.16M-document
++            # Wikipedia corpus that is ~130GB resident and ~25 minutes of pure-Python row
++            # iteration at EVERY job start -- paid again on every job requeue -- to
++            # serve at most ~50 lookups per search. Building only the id->index map costs
++            # ~1GB and ~1 minute, because the ids come from a single columnar read instead
++            # of materialising every row; text is then fetched per lookup from the
++            # memory-mapped Arrow table.
++            id_col = 'docid' if 'docid' in ds.column_names else (
++                     'id' if 'id' in ds.column_names else None)
++            if id_col is None:
++                raise ValueError("Dataset must contain either 'docid' or 'id' field")
++            text_col = 'text' if 'text' in ds.column_names else (
++                       'contents' if 'contents' in ds.column_names else None)
++            if text_col is None:
++                raise ValueError("Dataset must contain either 'text' or 'contents' field")
++
++            class _LazyDocText:
++                """Mapping-like view over an Arrow dataset; only .get()/len()/bool are used."""
++                def __init__(self, dataset, index, text_column):
++                    self._ds, self._idx, self._col = dataset, index, text_column
++                def get(self, docid, default=None):
++                    i = self._idx.get(str(docid))
++                    return default if i is None else self._ds[i][self._col]
++                def __contains__(self, docid):
++                    return str(docid) in self._idx
++                def __len__(self):
++                    return len(self._idx)
++                def __bool__(self):
++                    return len(self._idx) > 0
++
++            ids = ds[id_col]                       # one columnar read, no text materialised
++            index = {str(d): i for i, d in enumerate(ids)}
++            del ids
++            self.docid_to_text = _LazyDocText(ds, index, text_col)
++            logger.info(f'Indexed {len(self.docid_to_text)} passages (lazy text lookup)')
+         except Exception as e:
+             if "doesn't exist on the Hub or cannot be accessed" in str(e):
+                 logger.error(f"Dataset '{self.args.dataset_name}' access failed. This is likely an authentication issue.")
+@@ -267,7 +311,8 @@ class FaissSearcher(BaseSearcher):
+                     q_reps = self.model.encode_query(batch_dict)
+                     q_reps = q_reps.cpu().detach().numpy()
+         
+-        all_scores, psg_indices = self.retriever.search(q_reps, k)
++        with self.index_lock:
++            all_scores, psg_indices = self.retriever.search(q_reps, k)
+         
+         results = []
+         for score, index in zip(all_scores[0], psg_indices[0]):

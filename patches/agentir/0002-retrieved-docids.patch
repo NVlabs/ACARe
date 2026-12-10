@@ -1,0 +1,51 @@
+diff --git a/evaluation/search_agent/tools/tool_search.py b/evaluation/search_agent/tools/tool_search.py
+index 84e3c17..c3963e4 100644
+--- a/evaluation/search_agent/tools/tool_search.py
++++ b/evaluation/search_agent/tools/tool_search.py
+@@ -151,6 +151,7 @@ class SearchToolHandler:
+             search_turn.reranker = RerankerOutputs(
+                 output=search_result.get('rerank_output'),
+                 reasoning=search_result.get('rerank_reasoning'),
++                retrieved_docids=search_result.get('retrieved_docids'),
+                 pre_rerank_docids=search_result.get('pre_rerank_docids'),
+                 reranked_docids=search_result.get('reranked_docids')
+             )
+diff --git a/evaluation/search_agent/tools/types.py b/evaluation/search_agent/tools/types.py
+index 00bd52f..59ac2a2 100644
+--- a/evaluation/search_agent/tools/types.py
++++ b/evaluation/search_agent/tools/types.py
+@@ -12,6 +12,9 @@ class RerankerOutputs:
+     """Outputs from the reranker."""
+     output: Optional[str] = None
+     reasoning: Optional[str] = None
++    # The retriever's own ranking, before oracle positives are prepended. pre_rerank_docids
++    # is the merged pool, so it cannot show where the retriever itself placed a gold.
++    retrieved_docids: Optional[List[str]] = None
+     pre_rerank_docids: Optional[List[str]] = None
+     reranked_docids: Optional[List[str]] = None
+ 
+diff --git a/searcher/searchers/base.py b/searcher/searchers/base.py
+index d1074e7..1c90861 100644
+--- a/searcher/searchers/base.py
++++ b/searcher/searchers/base.py
+@@ -99,6 +99,12 @@ class BaseSearcher(ABC):
+             for result in results:
+                 result["snippet"] = result["text"]
+ 
++        # The retriever's own ranking, captured BEFORE prepending. Prepending merges the
++        # oracle positives to the front and dedups any that were also retrieved, which
++        # destroys their original rank -- so a pool saved after this point cannot answer
++        # "would the retriever have found this gold anyway?". Keep it for that analysis.
++        retrieved_docids = [r.get("docid") for r in results if "docid" in r]
++
+         # Handle prepend_candidates if present (for oracle reranking)
+         prepend_candidates = kwargs.get('prepend_candidates', [])
+         if prepend_candidates:
+@@ -158,6 +164,7 @@ class BaseSearcher(ABC):
+                 result = {
+                     "results": reranked_results.get("reranked_candidates", []),
+                     "rerank_output": reranked_results["raw_response"],
++                    "retrieved_docids": retrieved_docids,
+                     "pre_rerank_docids": pre_rerank_docids,
+                     "reranked_docids": reranked_results.get("reranked_docids", [])
+                 }
